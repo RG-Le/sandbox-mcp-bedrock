@@ -45,8 +45,21 @@ async def main():
     await monitor.start()
     print("Session Monitor started (background)")
     
+    from src.access.controller import AccessController
+
+    # Access Controller
+    access_controller = AccessController(settings)
+
     # 3. Launch CLI
-    cli = ExecutionSandboxCLI(session_manager, executor, settings)
+    # Pass all components needed for tools
+    cli = ExecutionSandboxCLI(
+        session_manager=session_manager,
+        executor=executor,
+        interpreter=interpreter,
+        storage=storage,
+        access_controller=access_controller,
+        settings=settings
+    )
     
     try:
         await cli.start()

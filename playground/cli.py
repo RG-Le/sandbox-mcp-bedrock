@@ -1,12 +1,22 @@
 import asyncio
 import sys
 import logging
-from typing import Optional
-from datetime import datetime
+import base64
+from typing import Optional, Any
+from pathlib import Path
 
-from src.config import Settings, AccessMode
+from mcp.types import TextContent
+
+from src.config import Settings
 from src.session.manager import SessionManager
-from src.session.state import SessionState
+from src.interpreter.executor import CodeExecutor
+from src.interpreter.client import CodeInterpreterClient
+from src.storage.base import StorageBackend
+from src.access.controller import AccessController
+
+# Import tool implementations directly
+# We access the internal handler functions to simulate server calls exactly
+from src.tools import session_tools, execution_tools, file_tools
 
 # Configure logging to stdout for the playground, but keep it clean
 logging.basicConfig(level=logging.INFO, format='%(message)s')
@@ -21,13 +31,23 @@ class Colors:
     ENDC = '\033[0m'
     BOLD = '\033[1m'
 
-from src.interpreter.executor import CodeExecutor
-
 class ExecutionSandboxCLI:
-    def __init__(self, session_manager: SessionManager, executor: CodeExecutor, settings: Settings):
+    def __init__(
+        self, 
+        session_manager: SessionManager, 
+        executor: CodeExecutor, 
+        interpreter: CodeInterpreterClient,
+        storage: StorageBackend,
+        access_controller: AccessController,
+        settings: Settings
+    ):
         self.manager = session_manager
         self.executor = executor
+        self.interpreter = interpreter
+        self.storage = storage
+        self.access_controller = access_controller
         self.settings = settings
+        
         self.current_user: Optional[str] = None
         self.current_conv: Optional[str] = None
         
@@ -35,8 +55,8 @@ class ExecutionSandboxCLI:
         self.users = ["developer", "tester", "admin"]
         
     async def start(self):
-        print(f"{Colors.HEADER}{Colors.BOLD}Execution Sandbox Playground{Colors.ENDC}")
-        print("Interactive testing environment for AWS Bedrock Code Interpreter")
+        print(f"{Colors.HEADER}{Colors.BOLD}Execution Sandbox Playground (MCP Tool Mode){Colors.ENDC}")
+        print("Interactive testing environment strictly using MCP Server Tool logic")
         print("-" * 50)
         
         try:
@@ -85,12 +105,11 @@ class ExecutionSandboxCLI:
     async def _select_conversation(self):
         print(f"\n{Colors.BLUE}Select Conversation:{Colors.ENDC}")
         
-        # List existing conversations from storage
-        # We need to access storage through the manager's access controller storage ref
-        # Usually manager.storage is the way
+        # We can use the list_workspace_files tool logic implicitly here, 
+        # or just use storage directly for user selection phase (not strictly a tool op)
         conversations = []
         try:
-            conversations = await self.manager.storage.list_conversations(self.current_user)
+            conversations = await self.storage.list_conversations(self.current_user)
         except Exception as e:
             print(f"Error listing conversations: {e}")
 
@@ -121,55 +140,64 @@ class ExecutionSandboxCLI:
             print("Invalid choice.")
 
     async def _get_input(self, prompt: str) -> str:
-        # Use asyncio.to_thread for input to not block the event loop (session monitor)
         return await asyncio.to_thread(input, prompt)
 
     async def _handle_command(self, cmd_line: str):
         parts = cmd_line.strip().split()
+        if not parts: return
+        
         cmd = parts[0].lower()
         args = parts[1:]
 
-        if cmd in ["quit", "exit"]:
-            print("Exiting playground.")
-            sys.exit(0)
-            
-        elif cmd == "switch":
-            self.current_user = None
-            self.current_conv = None
-            return
+        try:
+            if cmd in ["quit", "exit"]:
+                print("Exiting playground.")
+                sys.exit(0)
+                
+            elif cmd == "switch":
+                self.current_user = None
+                self.current_conv = None
+                return
 
-        elif cmd == "clear":
-            print("\033c", end="")
-            
-        elif cmd == "help":
-            self._print_help()
+            elif cmd == "clear":
+                print("\033c", end="")
+                
+            elif cmd == "help":
+                self._print_help()
 
-        elif cmd == "session":
-            await self._handle_session_command(args)
+            elif cmd == "session":
+                await self._handle_session_command(args)
 
-        elif cmd == "exec":
-            await self._handle_exec_command(args)
-            
-        elif cmd == "files":
-            await self._handle_file_command(args)
-            
-        elif cmd == "status":
-            await self._show_status()
+            elif cmd == "exec":
+                await self._handle_exec_command(args)
+                
+            elif cmd == "files":
+                await self._handle_file_command(args)
+                
+            elif cmd == "status":
+                await self._show_status()
 
-        else:
-            print(f"Unknown command: {cmd}")
+            else:
+                print(f"Unknown command: {cmd}")
+                
+        except Exception as e:
+            print(f"{Colors.FAIL}Error executing command: {e}{Colors.ENDC}")
 
     def _print_help(self):
         print(f"\n{Colors.BOLD}Commands:{Colors.ENDC}")
-        print("  session start [timeout_sec] [auto_terminate y/n]  Start a new session")
-        print("  session stop                                      Terminates current session")
-        print("  exec                                              Enter code execution mode")
-        print("  files ls                                          List files in sandbox")
-        print("  files upload <local_path>                         Upload file")
-        print("  files download <remote_file>                      Download file")
-        print("  status                                            Show session status")
-        print("  switch                                            Switch user/conversation")
+        print("  session <start|stop>                              Manage session")
+        print("  exec                                              Execute code")
+        print("  files <ls|upload|download>                        Manage files")
+        print("  status                                            Show status")
+        print("  switch                                            Switch user/context")
         print("  quit                                              Exit")
+
+    def _print_tool_response(self, response: list[TextContent]):
+        """Helper to print MCP tool responses."""
+        for content in response:
+            print(content.text)
+
+    # --- SESSION TOOLS ---
 
     async def _handle_session_command(self, args: list[str]):
         if not args:
@@ -179,50 +207,30 @@ class ExecutionSandboxCLI:
         subcmd = args[0].lower()
         
         if subcmd == "start":
-            # Defaults
-            timeout = self.settings.session_timeout_seconds
-            auto_term = False
-            
-            # Interactive prompts if not specified
-            if len(args) < 2:
-                 t_input = input(f"Timeout seconds ({timeout}): ").strip()
-                 if t_input:
-                     timeout = int(t_input)
-                 
-                 a_input = input("Auto-terminate after execution? (y/N): ").strip().lower()
-                 auto_term = a_input == 'y'
-            
-            try:
-                print(f"Starting session (Timeout: {timeout}s)...")
-                session = await self.manager.create_session(
-                    user_id=self.current_user,
-                    conv_id=self.current_conv,
-                    access_mode=AccessMode.LOCAL 
-                    # For playground we default to LOCAL, can add feature to switch later
-                )
-                print(f"{Colors.GREEN}Session Started!{Colors.ENDC}")
-                print(f"ID: {session.session_id}")
-                
-                # Store auto-term pref in metadata so we can use it during exec
-                session.metadata["auto_terminate_preference"] = auto_term
-                
-            except Exception as e:
-                print(f"{Colors.FAIL}Failed to start session: {e}{Colors.ENDC}")
+            # Just use defaults to keep it simple, or ask optionally.
+            # Using the tool implementation: _create_session
+            arguments = {
+                "user_id": self.current_user,
+                "conv_id": self.current_conv,
+                "mode": "local"
+            }
+            print(f"Calling tool: create_session({arguments})")
+            response = await session_tools._create_session(arguments, self.manager)
+            self._print_tool_response(response)
 
         elif subcmd == "stop":
-            try:
-                print("Stopping session...")
-                await self.manager.terminate_session(self.current_user, self.current_conv, sync_files=True)
-                print(f"{Colors.GREEN}Session Stopped.{Colors.ENDC}")
-            except Exception as e:
-                print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+            arguments = {
+                "user_id": self.current_user,
+                "conv_id": self.current_conv,
+                "sync_files": True
+            }
+            print(f"Calling tool: terminate_session({arguments})")
+            response = await session_tools._terminate_session(arguments, self.manager)
+            self._print_tool_response(response)
+
+    # --- EXECUTION TOOLS ---
 
     async def _handle_exec_command(self, args: list[str]):
-        session = await self.manager.get_session(self.current_user, self.current_conv)
-        if not session or not session.is_active:
-            print(f"{Colors.WARNING}No active session. Use 'session start' first.{Colors.ENDC}")
-            return
-
         print(f"{Colors.BLUE}Enter code (end with empty line):{Colors.ENDC}")
         code_lines = []
         while True:
@@ -232,33 +240,21 @@ class ExecutionSandboxCLI:
             code_lines.append(line)
         
         code = "\n".join(code_lines)
-        if not code:
-            return
+        if not code: return
 
-        try:
-            print("Executing...")
-            result = await self.executor.execute(
-                session_id=session.session_id,
-                code=code
-            )
-            
-            print(f"\n{Colors.BOLD}--- Output ---{Colors.ENDC}")
-            print(result.output)
-            
-            if result.error:
-                 print(f"{Colors.FAIL}--- Error ---{Colors.ENDC}")
-                 print(result.error)
-            
-            if result.files_created:
-                print(f"{Colors.CYAN}Created Files: {result.files_created}{Colors.ENDC}")
+        # Call execute_code tool
+        arguments = {
+            "user_id": self.current_user,
+            "conv_id": self.current_conv,
+            "code": code,
+            "language": "python"
+        }
+        
+        print("Calling tool: execute_code(...)")
+        response = await execution_tools._execute_code(arguments, self.manager, self.executor)
+        self._print_tool_response(response)
 
-            # Auto-terminate check
-            if session.metadata.get("auto_terminate_preference"):
-                print(f"\n{Colors.WARNING}Auto-terminating session...{Colors.ENDC}")
-                await self.manager.terminate_session(self.current_user, self.current_conv, sync_files=True)
-
-        except Exception as e:
-            print(f"{Colors.FAIL}Execution failed: {e}{Colors.ENDC}")
+    # --- FILE TOOLS ---
 
     async def _handle_file_command(self, args: list[str]):
         if not args:
@@ -267,19 +263,31 @@ class ExecutionSandboxCLI:
             
         cmd = args[0].lower()
         session = await self.manager.get_session(self.current_user, self.current_conv)
-        
+        is_active = session and session.is_active
+
         if cmd == "ls":
-            if not session or not session.is_active:
-                # If no session, list from local storage
-                files = await self.manager.storage.list_files(self.current_user, self.current_conv)
-                print(f"{Colors.BLUE}Local Files:{Colors.ENDC}")
+            if not is_active:
+                # Use list_workspace_files tool
+                arguments = {
+                    "user_id": self.current_user,
+                    "conv_id": self.current_conv
+                }
+                print(f"Calling tool: list_workspace_files({arguments})")
+                response = await file_tools._list_workspace_files(
+                    arguments, self.manager, self.storage, self.access_controller
+                )
+                self._print_tool_response(response)
             else:
-                # List from interpreter
-                print(f"{Colors.BLUE}Session Files:{Colors.ENDC}")
-                files = await self.manager.list_files(self.current_user, self.current_conv)
-            
-            for f in files:
-                print(f"- {f.name} ({f.size} bytes)")
+                # Use list_session_files tool
+                arguments = {
+                    "user_id": self.current_user,
+                    "conv_id": self.current_conv
+                }
+                print(f"Calling tool: list_session_files({arguments})")
+                response = await file_tools._list_session_files(
+                    arguments, self.manager, self.interpreter
+                )
+                self._print_tool_response(response)
 
         elif cmd == "upload":
             if len(args) < 2:
@@ -287,13 +295,29 @@ class ExecutionSandboxCLI:
                 return
             path = args[1]
             try:
-                # For playground ease, we read the local file from disk and pass content
+                # Read local file
                 with open(path, "rb") as f:
-                    content = f.read()
-                filename = path.split("\\")[-1].split("/")[-1]
+                    content_bytes = f.read()
                 
-                await self.manager.upload_file(self.current_user, self.current_conv, filename, content)
-                print(f"{Colors.GREEN}Uploaded {filename}{Colors.ENDC}")
+                filename = Path(path).name
+                # Encode to base64 for the tool
+                content_b64 = base64.b64encode(content_bytes).decode('ascii')
+                
+                arguments = {
+                    "user_id": self.current_user,
+                    "conv_id": self.current_conv,
+                    "filename": filename,
+                    "content": content_b64,
+                    "encoding": "base64"
+                }
+                
+                # Use upload_file tool
+                print(f"Calling tool: upload_file({filename})")
+                response = await file_tools._upload_file(
+                    arguments, self.manager, self.interpreter, self.storage
+                )
+                self._print_tool_response(response)
+                
             except Exception as e:
                 print(f"{Colors.FAIL}Upload failed: {e}{Colors.ENDC}")
 
@@ -303,29 +327,66 @@ class ExecutionSandboxCLI:
                 return
             filename = args[1]
             try:
-                content = await self.manager.download_file(self.current_user, self.current_conv, filename)
-                # Save to current dir
-                with open(filename, "wb") as f:
-                    f.write(content)
-                print(f"{Colors.GREEN}Downloaded {filename} to current directory{Colors.ENDC}")
+                # Use download_file tool
+                # NOTE: Tool only downloads from SESSION.
+                # If we want to read from storage, we technically check if session active.
+                # If not active, we can't use _download_file tool (it errors).
+                # But we can read from storage directly if we want playground to verify persistence.
+                
+                if is_active:
+                    arguments = {
+                        "user_id": self.current_user,
+                        "conv_id": self.current_conv,
+                        "filename": filename,
+                        "encoding": "base64"
+                    }
+                    print(f"Calling tool: download_file({filename})")
+                    response = await file_tools._download_file(
+                        arguments, self.manager, self.interpreter
+                    )
+                    
+                    # Extract content from response text (it's formatted markdown)
+                    # This is tricky because the tool returns text meant for LLM.
+                    # We have to parse it back out for the CLI to be useful.
+                    # Or we just assume the tool works and print the result.
+                    
+                    # For CLI usability, we should try to save it.
+                    # The response format in _download_file is:
+                    # ```\n{content}\n```
+                    
+                    text_resp = response[0].text
+                    if "```" in text_resp:
+                        # Simple extraction
+                        content_str = text_resp.split("```")[1].strip()
+                        content_bytes = base64.b64decode(content_str)
+                        
+                        with open(filename, "wb") as f:
+                            f.write(content_bytes)
+                        print(f"{Colors.GREEN}Saved {filename} to local disk.{Colors.ENDC}")
+                    else:
+                        print("Could not extract file content from tool response.")
+                        print(text_resp)
+                
+                else:
+                    # Fallback to direct storage read for verification
+                    print(f"Session not active. reading from storage directly...")
+                    content = await self.storage.read_file(self.current_user, self.current_conv, filename)
+                    with open(filename, "wb") as f:
+                        f.write(content)
+                    print(f"{Colors.GREEN}Saved {filename} to local disk (from storage).{Colors.ENDC}")
+
             except Exception as e:
                 print(f"{Colors.FAIL}Download failed: {e}{Colors.ENDC}")
 
     async def _show_status(self):
-        session = await self.manager.get_session(self.current_user, self.current_conv)
-        print(f"\n{Colors.BOLD}Current Context:{Colors.ENDC}")
-        print(f"User: {self.current_user}")
-        print(f"Conv: {self.current_conv}")
-        
-        if session:
-            print(f"Session ID: {session.session_id}")
-            print(f"State: {session.state.value}")
-            print(f"Created: {session.created_at}")
-            print(f"Last Active: {session.last_activity_at}")
-            print(f"Files: {len(session.files_uploaded) + len(session.files_created)}")
-        else:
-            print("No active session.")
+        # Use get_session tool
+        arguments = {
+            "user_id": self.current_user,
+            "conv_id": self.current_conv
+        }
+        print(f"Calling tool: get_session({arguments})")
+        response = await session_tools._get_session(arguments, self.manager)
+        self._print_tool_response(response)
 
     async def _cleanup(self):
         print("Cleaning up...")
-        # Optional: terminate all sessions?
